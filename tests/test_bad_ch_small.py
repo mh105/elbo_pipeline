@@ -1,4 +1,5 @@
 import unittest
+from contextlib import ExitStack
 from unittest.mock import patch
 
 import mne
@@ -15,6 +16,42 @@ def native_field(seconds=24):
 
 
 class TestSmallDetection(unittest.TestCase):
+    def test_second_pass_clears_false_small_neighbors_of_a_large_channel(self):
+        raw = native_field()
+        raw._data[raw.ch_names.index("E10")] += 200e-6 * np.sin(2 * np.pi * 8 * raw.times)
+        raw.info["bads"] = ["E100"]
+        original = raw.copy()
+        flatlines = flatline_result(raw, {})
+        report = {"manual": ["E100"]}
+        small_reports = []
+        detect_small = step2.bad_ch_by_small
+
+        def record_small(raw, **kwargs):
+            result = detect_small(raw, **kwargs)
+            small_reports.append(result["small"])
+            return result
+
+        with ExitStack() as stack:
+            stack.enter_context(patch.object(step2, "bad_ch_by_small", side_effect=record_small))
+            # Exercise the real detectors; leave later voltage-changing steps out.
+            for name in ("plot_bad_ch_report", "plot_voltage_traces",
+                         "interpolate_local_artifacts_inplace", "validate_reference_inplace",
+                         "mask_segment_by_voltage", "apply_asr_inplace"):
+                stack.enter_context(patch.object(step2, name))
+            stack.enter_context(patch.object(mne.io.BaseRaw, "compute_psd"))
+            step2.bad_ch_time_detection_inplace(raw, report, flatlines)
+
+        self.assertEqual(len(small_reports), 2)
+        self.assertIn("E16", small_reports[0])
+        self.assertEqual(small_reports[1], [])
+        self.assertEqual(report["small"], [])
+        self.assertEqual(report["manual"], ["E100"])
+        self.assertIn("E100", raw.info["bads"])
+        self.assertIn("E10", report["std"])
+        self.assertTrue(set(small_reports[0]).isdisjoint(raw.info["bads"]))
+        np.testing.assert_array_equal(raw.get_data(), original.get_data())
+        self.assertEqual(raw.annotations, original.annotations)
+
     def test_attenuation_is_flagged_and_amplification_is_not(self):
         raw = native_field()
         raw._data[raw.ch_names.index("E10")] *= 0.1

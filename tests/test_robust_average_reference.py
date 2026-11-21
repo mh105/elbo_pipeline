@@ -138,6 +138,27 @@ class TestRobustAverageReference(unittest.TestCase):
         self.assertEqual(bad_ch_report, report)
         self.assertIsNot(bad_ch_report, report)
 
+    def test_plot_false_skips_diagnostics_but_updates_bads_and_report(self):
+        raw = make_native_raw(noisy="O1")
+        raw.info["bads"] = ["T7", "EOG"]
+        native = raw.copy()
+        bad_ch_report = {"impedance": ["T7"]}
+        with patch.object(mne.io.BaseRaw, "compute_psd") as psd:
+            report, details = step2.bad_ch_under_robust_ref(
+                raw, bad_ch_report, plot=False, return_details=True,
+            )
+        self.plot_report.assert_not_called()
+        self.topomap.assert_not_called()
+        self.traces.assert_not_called()
+        psd.assert_not_called()
+        self.assertEqual(report["std"], ["O1"])
+        self.assertEqual(bad_ch_report["std"], ["O1"])
+        self.assertEqual(bad_ch_report["impedance"], ["T7"])
+        self.assertEqual(raw.info["bads"], ["T7", "EOG", "O1"])
+        np.testing.assert_array_equal(raw.get_data(), native.get_data())
+        _, mean = interpolated_average(native, ["T7", "O1"])
+        np.testing.assert_allclose(details["final_reference"], mean, rtol=0, atol=1e-15)
+
     def test_details_describe_each_pass_without_changing_the_result(self):
         raw = make_native_raw(noisy="O1")
         raw.info["bads"] = ["T7", "EOG"]
@@ -178,7 +199,7 @@ class TestRobustAverageReference(unittest.TestCase):
 
     def test_small_is_not_run_in_any_pass(self):
         with patch.object(step2, "bad_ch_by_small", side_effect=AssertionError(
-            "Smallness must only be checked before robust average referencing."
+            "Smallness must be checked outside the robust-reference iteration."
         )) as small:
             report, details = step2.bad_ch_under_robust_ref(
                 make_native_raw(noisy="O1"), return_details=True,

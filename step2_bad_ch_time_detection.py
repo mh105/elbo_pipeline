@@ -43,13 +43,16 @@ bad_ch_by_small returns observed/predicted MAD ratios and their robust
 z-scores; bad_ch_by_pop counts individual electrode pops instead; its details
 include each channel's pop times and step sizes.
 
-bad_ch_by_small runs once on native-reference data, after bad_ch_by_pop and
-before bad_ch_under_robust_ref. It predicts each channel from all other valid
-EEG channels, including the known-zero reference, using cached spherical
-splines. Locally flat channels remain scored targets but are not donors. In
-each window, score log(observed MAD / predicted MAD) against the cross-channel
-median and MAD. Robust z below -5 in more than 25% of a channel's scorable
-windows flags smallness.
+bad_ch_by_small runs on native-reference data after bad_ch_by_pop, first
+tentatively before bad_ch_under_robust_ref, then again with that tentative
+robust pass's detections excluded. Replace the small flags and discard the
+tentative robust flags before the final bad_ch_under_robust_ref call. It
+predicts each channel from all other valid EEG channels, including the
+known-zero reference, using cached spherical splines. Locally flat channels
+remain scored targets but are not donors. In each window, score
+log(observed MAD / predicted MAD) against the cross-channel median and MAD.
+Robust z below -5 in more than 25% of a channel's scorable windows flags
+smallness.
 
 bad_ch_by_correlation and bad_ch_by_RANSAC compare each channel with the others
 on a copy band-limited to 1-45 Hz. The first flags channels that frequently
@@ -2798,11 +2801,12 @@ def bad_ch_by_small(
 
     Require the native reference, as in bad_ch_by_flatline. Exclude existing
     bads and non-EEG channels from targets and donors; the known-zero native
-    reference is always a donor, never a target. Run once after bad_ch_by_pop,
-    before bad_ch_under_robust_ref, on the supplied data without further
-    filtering. Use complete non-overlapping window_length-second windows from
-    the Raw start (2 s by default). Ignore the trailing partial window, BAD
-    annotations, and the temporary voltage mask.
+    reference is always a donor, never a target. Use the supplied data without
+    further filtering. bad_ch_time_detection_inplace runs this twice, around a
+    tentative bad_ch_under_robust_ref pass, then keeps only the second small
+    report for the final robust pass. Use complete non-overlapping
+    window_length-second windows from the Raw start (2 s by default). Ignore
+    the trailing partial window, BAD annotations, and the temporary voltage mask.
 
     Predict each target from all other eligible EEG channels with spherical
     splines. Exclude donors whose window overlaps their local flat intervals,
@@ -3266,7 +3270,7 @@ def bad_ch_by_RANSAC(
 
 def bad_ch_under_robust_ref(
     raw, bad_ch_report=None, reference_channel=None, max_iterations=10,
-    *, flatlines=None, return_details=False,
+    *, flatlines=None, return_details=False, plot=True,
 ):
     """Detect bad channels under a robust average reference, add them to
     raw.info["bads"], and return their bad-channel report.
@@ -3307,7 +3311,8 @@ def bad_ch_under_robust_ref(
     data and annotations are unchanged: raw keeps the native reference, and bad
     channels keep their recorded traces. Run
     interpolate_local_artifacts_inplace afterwards to jointly repair local
-    flats and pops of the channels that stay good.
+    flats and pops of the channels that stay good. With plot=False, skip the
+    plots and PSD computation while still updating bad-channel labels.
 
     Return robust_bad_ch_report, the last pass's {criterion: names} (after a
     cycle, each criterion's channels across the cycling passes). If
@@ -3430,15 +3435,17 @@ def bad_ch_under_robust_ref(
         )
 
     # Before listing the flags, so that only the existing bads are gray.
-    plot_bad_ch_report(raw, robust_bad_ch_report)
+    if plot:
+        plot_bad_ch_report(raw, robust_bad_ch_report)
     raw.info["bads"] = list(dict.fromkeys(raw.info["bads"] + flagged))
     # The median Welch PSD shows persistent channel power; brief large
     # events barely count.
-    raw.compute_psd(
-        fmax=45.0, average="median", verbose=False,
-        exclude=raw.info["bads"] + [reference_channel],
-    ).plot_topomap(dB=True)
-    plot_voltage_traces(raw)
+    if plot:
+        raw.compute_psd(
+            fmax=45.0, average="median", verbose=False,
+            exclude=raw.info["bads"] + [reference_channel],
+        ).plot_topomap(dB=True)
+        plot_voltage_traces(raw)
 
     if bad_ch_report is not None:
         for criterion, names in robust_bad_ch_report.items():
@@ -4083,12 +4090,26 @@ def bad_ch_time_detection_inplace(raw, bad_ch_report, flatlines):
     Supply preloaded native-reference data. Line-noise removal and filtering
     remain the caller's responsibility. Require the initial bad_ch_report and
     flatlines detected before filtering. Update the supplied report in place.
-    Retain the detectors' existing plots.
+    Refresh small-channel detections after a tentative robust-reference pass,
+    discard its flags, then run the final robust-reference detection. Retain
+    the final detectors' existing plots.
     """
     bad_ch_report.update(bad_ch_by_voltage(raw, flatlines=flatlines))
     bad_ch_report.update(bad_ch_by_HFnoise(raw, flatlines=flatlines))
     bad_ch_report.update(bad_ch_by_pop(raw, flatlines=flatlines))
-    bad_ch_report.update(bad_ch_by_small(raw, flatlines=flatlines))
+    initial_bads = raw.info["bads"].copy()
+
+    # Identify tentative-small channels before robust-reference detection
+    temp = bad_ch_by_small(raw, flatlines=flatlines)["small"]
+    # Restore tentative-small channels after tentative robust-reference detection
+    bad_ch_under_robust_ref(raw, flatlines=flatlines, plot=False)
+    raw.info["bads"] = [name for name in raw.info["bads"] if name not in temp]
+    # Final small-channel detection after tentative robust-reference detection
+    bad_ch_report.update(bad_ch_by_small(
+        raw, flatlines=flatlines, reference_channel=flatlines["reference_channel"],
+    ))
+    # Keep only initial flags and final small-channel flags
+    raw.info["bads"] = initial_bads + bad_ch_report["small"]
     plot_bad_ch_report(raw, bad_ch_report)
 
     bad_ch_under_robust_ref(raw, bad_ch_report, flatlines=flatlines)
